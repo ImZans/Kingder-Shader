@@ -1,0 +1,25 @@
+name: Compile Kingder Shader
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-fxc:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile FX to FXC
+        shell: pwsh
+        run: |
+          $fxc = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Filter "fxc.exe" -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -like "*\x64\*" } |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $fxc) { throw "fxc.exe tidak ditemukan" }
+          & $fxc /T fx_2_0 /O3 /Fo "Assets/Effects/KingderGrading.fxc" "Assets/Effects/KingderGrading.fx"
+          if ($LASTEXITCODE -ne 0) { throw "Compile gagal dengan kode $LASTEXITCODE" }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: KingderGrading-fxc
+          path: Assets/Effects/KingderGrading.fxc
