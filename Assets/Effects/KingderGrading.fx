@@ -1,149 +1,93 @@
-sampler uImage0 : register(s0);
-float uTime;
+// CosmicFilter.fx — tModLoader 1.4.4 Screen/Filter Shader
+// Efek: Cosmic / Galaxy Rainbow + Holographic Scanlines + Chromatic Aberration + Twinkling Stars
+// Kompatibel dengan HLSL Shader Model 2.0 (ps_2_0) & 3.0 (ps_3_0) serta FNA/MojoShader.
+//
+// Compile dengan DirectX FXC (Windows SDK):
+//   fxc.exe /T fx_2_0 /Fo CosmicFilter.fxc CosmicFilter.fx
+// Atau gunakan EasyXnb / fxcompiler (Reach) untuk menghasilkan CosmicFilter.xnb.
 
-// Parameter palet & color grading (dikirim dari KingderShaderSystem.cs)
-float3 uShadowTint;
-float3 uHighlightTint;
-float3 uFogColor;
-float uGradingStrength;
+sampler uImage0 : register(s0); // Layar game Terraria saat ini
+sampler uImage1 : register(s1);
+sampler uImage2 : register(s2);
+sampler uImage3 : register(s3);
+
+float3 uColor;                  // Warna tint cosmic utama (default diset dari C#)
+float3 uSecondaryColor;         // Warna tint cosmic sekunder
+float2 uScreenResolution;       // Resolusi layar (mis. 1920 x 1080)
+float2 uScreenPosition;         // Posisi kamera dunia
+float2 uTargetPosition;         // Posisi target (biasanya pemain/boss)
+float2 uDirection;              // Arah (float2 pada ScreenShaderData)
+float uOpacity;                 // Opasitas filter (0..1)
+float uTime;                    // Waktu berjalan (otomatis bertambah)
+float uIntensity;               // Intensitas efek (mis. distorsi chromatic)
+float uProgress;                // Progres kustom (0..1)
+float2 uImageSize1;
+float2 uImageSize2;
+float2 uImageSize3;
+float2 uImageOffset;
 float uSaturation;
-float uContrast;
-float uNightLift;
-float uFogStrength;
-float uVignetteStrength;
-float uTorchWarmth;
+float4 uSourceRect;
+float2 uZoom;
 
-// Parameter khusus FullPass
-float uBloomStrength;
-float uHeatHazeStrength;
-float uRippleStrength;
-float uCausticsStrength;
-float2 uTexelStep;
-
-// Gelombang segitiga hemat GPU (pengganti sin() yang lebih berat di ps_2_0)
-float TriWave(float x)
+// Fungsi utama Pixel Shader
+float4 CosmicHologram(float4 sampleColor : COLOR0, float2 coords : TEXCOORD0) : COLOR0
 {
-    return abs(frac(x) * 2.0 - 1.0);
-}
-
-// Fungsi inti satu pass: angkat bayangan gelap, split-tone, kontras,
-// anti-overbright tone map, kehangatan obor, kabut, dan vignette.
-float3 ApplyGrading(float3 col, float2 coords)
-{
-    float luma = dot(col, float3(0.299, 0.587, 0.114));
-
-    // Jaga detail gelap di malam/goa tanpa memutihkan siang hari
-    float darkLift = saturate(1.0 - luma * 2.5) * uNightLift;
-    float3 lifted = col + darkLift;
-
-    // Saturasi relatif terhadap luminance
-    float3 satCol = lerp(luma.xxx, lifted, uSaturation);
-
-    // Split-toning lembut: highlight terang + shadow dingin/hangat tanpa merusak warna proyektil
-    float3 tinted = satCol * lerp(1.0, uHighlightTint, luma * 0.35);
-    float invLuma = 1.0 - luma;
-    tinted = lerp(tinted, uShadowTint, invLuma * invLuma * 0.22);
-
-    // Kontras di sekitar titik tengah 0.5
-    float3 contrasted = (tinted - 0.5) * uContrast + 0.5;
-
-    // Anti-overbright soft roll-off berbasis channel tertinggi agar warna tetap bersih
-    float peak = max(contrasted.r, max(contrasted.g, contrasted.b));
-    float scale = 1.0 / (1.0 + max(peak - 0.82, 0.0) * 0.45);
-    float3 mapped = saturate(contrasted * scale);
-
-    // Campur hasil color grading sesuai slider intensitas
-    float3 graded = lerp(lifted, mapped, uGradingStrength);
-
-    // Nuansa hangat tipis di area sangat terang (obor, lava, bijih glowing)
-    float warmMask = saturate((luma - 0.45) * 2.0) * uTorchWarmth;
-    graded += float3(0.18, 0.09, 0.01) * warmMask;
-
-    // Kabut bergeser tipis, lebih pekat di area bawah agar langit/bos tetap jernih
-    float fogWave = TriWave(coords.x * 1.15 + uTime * 0.03 + coords.y * 0.25);
-    float fogAmt = saturate(coords.y * 1.15) * (0.55 + 0.45 * fogWave) * uFogStrength;
-    graded = lerp(graded, uFogColor, saturate(fogAmt));
-
-    // Vignette hemat GPU (memakai jarak kuadrat tanpa sqrt)
+    // 1. Koordinat relatif ke tengah layar + koreksi rasio aspek
     float2 centered = coords - 0.5;
-    float vig = saturate(dot(centered, centered) * 2.2) * uVignetteStrength;
-    graded *= (1.0 - vig);
+    float aspect = uScreenResolution.x / max(uScreenResolution.y, 1.0);
+    float2 p = float2(centered.x * aspect, centered.y);
+    float dist2 = dot(p, p);
 
-    return saturate(graded);
-}
+    // Mask vignette halus agar pinggir layar lebih terasa kosmik & tengah tetap jelas dibaca
+    float vignette = saturate(dist2 * 1.45);
+    float edgeAlpha = vignette * uOpacity;
 
-// Pass Ringan: 1 texture fetch (kompatibel luas & hemat baterai)
-float4 LitePixelShader(float4 sampleColor : COLOR0, float2 coords : TEXCOORD0) : COLOR0
-{
-    float4 baseCol = tex2D(uImage0, coords);
-    float3 result = ApplyGrading(baseCol.rgb, coords);
-    return float4(result, baseCol.a);
-}
+    // 2. Chromatic Aberration (RGB split) halus di tepi layar
+    float aberr = (0.0018 + 0.0032 * uIntensity) * edgeAlpha;
+    float2 shift = centered * aberr;
+    float4 base = tex2D(uImage0, coords);
+    float r = tex2D(uImage0, coords + shift).r;
+    float b = tex2D(uImage0, coords - shift).b;
+    float3 scene = float3(r, base.g, b);
 
-// Pass Lengkap: + 4-tap Fake Bloom, Heat Haze, Riak & Caustics bawah air
-float4 FullPixelShader(float4 sampleColor : COLOR0, float2 coords : TEXCOORD0) : COLOR0
-{
-    float2 uv = coords;
+    // 3. Palet Pelangi / Nebula Kosmik Dinamis (tanpa sin/cos berat agar aman di ps_2_0)
+    float wave = dot(p, float2(0.75, 0.55)) + dist2 * 0.85 - uTime * 0.14;
+    float3 hue = frac(wave + float3(0.0, 0.333333, 0.666667));
+    float3 rainbow = saturate(abs(hue * 6.0 - 3.0) - 1.0);
+    rainbow = rainbow * rainbow * (3.0 - 2.0 * rainbow); // kurva halus (smoothstep-like)
 
-    // Distorsi panas (Gurun siang / Underworld) — otomatis 0 saat Safe Mode
-    if (uHeatHazeStrength > 0.001)
-    {
-        float haze = TriWave(uv.y * 9.0 - uTime * 1.35) - 0.5;
-        uv.x += haze * uHeatHazeStrength * 0.0045;
-    }
+    // Padukan pelangi dengan warna kustom uColor -> uSecondaryColor dari C#
+    float3 tint = lerp(uColor, uSecondaryColor, saturate(coords.y));
+    float3 cosmic = lerp(rainbow, tint, 0.38);
 
-    // Riak halus saat pemain menyelam di air — otomatis 0 saat Safe Mode
-    if (uRippleStrength > 0.001)
-    {
-        float rx = TriWave(uv.y * 11.0 + uTime * 0.90) - 0.5;
-        float ry = TriWave(uv.x * 8.0 - uTime * 0.70) - 0.5;
-        uv.x += rx * uRippleStrength * 0.0035;
-        uv.y += ry * uRippleStrength * 0.0020;
-    }
+    // 4. Holographic Scanlines bergerak halus
+    float scanWave = abs(frac(coords.y * (uScreenResolution.y * 0.25) - uTime * 1.25) * 2.0 - 1.0);
+    float scanLine = saturate(scanWave * 2.2 - 1.2) * 0.08;
 
-    // Pastikan koordinat tidak keluar tepi layar
-    uv = saturate(uv);
+    // 5. Bintang berkedip prosedural (memakai p yang sudah koreksi aspek, hemat instruksi)
+    float2 starUv = p * 22.0 + uTime * float2(0.05, -0.025);
+    float2 cellId = floor(starUv);
+    float2 cellLocal = starUv - cellId - 0.5;
+    float rnd = frac(dot(cellId, float2(0.2247, 1.3534)));
+    rnd = frac(rnd * (rnd + 33.33));
+    float twinkle = abs(frac(uTime * 0.45 + rnd * 9.0) * 2.0 - 1.0);
+    float starMask = saturate(rnd * 10.0 - 8.6) * saturate(1.0 - dot(cellLocal, cellLocal) * 32.0) * twinkle;
 
-    float4 baseCol = tex2D(uImage0, uv);
-    float3 col = baseCol.rgb;
+    // 6. Gabungkan semua lapisan dengan tetap menjaga keterbacaan gameplay Terraria
+    float edgeFade = 0.32 + vignette;
+    float blendStrength = (0.14 + vignette * 0.46) * uOpacity;
+    float3 graded = lerp(scene, scene * (0.76 + cosmic * 0.58) + cosmic * 0.16, blendStrength);
+    float3 holoAdd = (cosmic * scanLine + starMask * (cosmic + 0.35)) * (edgeFade * uOpacity);
 
-    // 4-tap diamond Fake Bloom tanpa alokasi RenderTarget tambahan
-    if (uBloomStrength > 0.001)
-    {
-        float3 b1 = tex2D(uImage0, saturate(uv + float2( uTexelStep.x, 0.0))).rgb;
-        float3 b2 = tex2D(uImage0, saturate(uv + float2(-uTexelStep.x, 0.0))).rgb;
-        float3 b3 = tex2D(uImage0, saturate(uv + float2(0.0,  uTexelStep.y))).rgb;
-        float3 b4 = tex2D(uImage0, saturate(uv + float2(0.0, -uTexelStep.y))).rgb;
-
-        float3 bloomAvg = (b1 + b2 + b3 + b4) * 0.25;
-        float bloomLuma = dot(bloomAvg, float3(0.299, 0.587, 0.114));
-        float bloomMask = saturate((bloomLuma - 0.62) * 2.6);
-
-        col += bloomAvg * (bloomMask * uBloomStrength * 0.65);
-    }
-
-    // Pantulan cahaya bawah air tanpa tekstur ekstra
-    if (uCausticsStrength > 0.001)
-    {
-        float c1 = TriWave(uv.x * 16.0 + uv.y * 8.0 + uTime * 0.55);
-        float c2 = TriWave(uv.x * 11.0 - uv.y * 13.0 - uTime * 0.42);
-        float caustics = saturate((c1 * c2 - 0.35) * 2.2) * uCausticsStrength * 0.18;
-        col += float3(0.55, 0.88, 1.0) * caustics;
-    }
-
-    float3 result = ApplyGrading(col, uv);
-    return float4(result, baseCol.a);
+    return float4(graded + holoAdd, base.a);
 }
 
 technique Technique1
 {
-    pass LitePass
+    pass CosmicHologramPass
     {
-        PixelShader = compile ps_2_0 LitePixelShader();
-    }
-
-    pass FullPass
-    {
-        PixelShader = compile ps_3_0 FullPixelShader();
+        // Gunakan ps_2_0 agar kompatibel luas (EasyXnb/fxcompiler/fxc).
+        // Jika butuh efek lebih kompleks dengan loop/noise tambahan, bisa diganti ke ps_3_0.
+        PixelShader = compile ps_2_0 CosmicHologram();
     }
 }
